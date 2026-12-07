@@ -1,0 +1,1152 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local LocalPlayer = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+
+-- 功能開關與瞄準調教狀態
+local espEnabled = true
+local spinEnabled = false
+local eyeOpen = false
+local aimOpen = false
+local aimSettingsOpen = false
+local nearAimEnabled = false
+local nearAimPanelOpen = false
+local activeAimIndex = nil
+local targetPlayerToTeleport = nil
+local targetPlayerToAim = nil
+
+-- 進階瞄準參數
+local aimPartMode = "Head" -- "Head" 或 "Body"
+local hitChance = 100      -- 0 ~ 100 (%)
+local currentMissOffset = Vector3.new(0, 0, 0)
+local lastRollTime = 0
+
+local MIN_FILTER_BOXES = 5 -- 啟動與減少時的最小輸入框數量
+
+-- 確保掛載到 PlayerGui，強制在手機畫面上顯示
+local playerGui = LocalPlayer:WaitForChild("PlayerGui")
+if playerGui:FindFirstChild("OCC_iOS_Menu_WhitelistedNear") then
+    playerGui.OCC_iOS_Menu_WhitelistedNear:Destroy()
+end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "OCC_iOS_Menu_WhitelistedNear"
+screenGui.ResetOnSpawn = false
+screenGui.IgnoreGuiInset = true
+screenGui.DisplayOrder = 999999
+screenGui.Parent = playerGui
+
+-- 通用介面拖曳函式（讓所有面板都能用手指自由移動）
+local function makeDraggable(dragHandle, targetFrame)
+    local dragging, dragStart, startPos
+    dragHandle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = targetFrame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            targetFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+end
+
+-- 儲存指定玩家名單的輸入框清單
+local allowedBoxes = {}
+
+-- 判斷玩家是否出現在指定玩家輸入框中
+local function isDesignatedPlayer(player)
+    for _, box in ipairs(allowedBoxes) do
+        local raw = box.Text
+        if raw and raw ~= "" then
+            local filterText = string.lower(raw)
+            if string.find(string.lower(player.Name), filterText)
+                or string.find(string.lower(player.DisplayName), filterText)
+                or tostring(player.UserId) == filterText then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- 尋找距離自己最近的「指定玩家」存活目標
+local function getNearestDesignatedTarget()
+    local myChar = LocalPlayer.Character
+    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if not myRoot then
+        return nil, nil
+    end
+
+    local nearestPlayer = nil
+    local shortestDist = math.huge
+
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and isDesignatedPlayer(p) and p.Character then
+            local hum = p.Character:FindFirstChild("Humanoid")
+            local root = p.Character:FindFirstChild("HumanoidRootPart")
+            if hum and root and hum.Health > 0 then
+                local dist = (root.Position - myRoot.Position).Magnitude
+                if dist < shortestDist then
+                    shortestDist = dist
+                    nearestPlayer = p
+                end
+            end
+        end
+    end
+
+    if nearestPlayer then
+        return nearestPlayer, math.floor(shortestDist)
+    end
+    return nil, nil
+end
+
+-- 1. 頂端人數顯示標籤
+local infoLabel = Instance.new("TextLabel")
+infoLabel.Name = "InfoLabel"
+infoLabel.Size = UDim2.new(0, 180, 0, 24)
+infoLabel.AnchorPoint = Vector2.new(0.5, 0)
+infoLabel.Position = UDim2.new(0.5, 0, 0, 5)
+infoLabel.BackgroundTransparency = 0.6
+infoLabel.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+infoLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+infoLabel.TextSize = 13
+infoLabel.TextStrokeTransparency = 0
+infoLabel.Font = Enum.Font.SourceSansBold
+infoLabel.Text = "線上人數: 0 | 顯示中: 0"
+local infoCorner = Instance.new("UICorner")
+infoCorner.CornerRadius = UDim.new(0, 4)
+infoCorner.Parent = infoLabel
+infoLabel.Parent = screenGui
+
+-- 2. 主控制面板
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.Size = UDim2.new(0, 160, 0, 210)
+mainFrame.Position = UDim2.new(0, 20, 0.25, 0)
+mainFrame.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+mainFrame.BackgroundTransparency = 0.2
+mainFrame.BorderSizePixel = 0
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 6)
+mainCorner.Parent = mainFrame
+mainFrame.Parent = screenGui
+
+local titleBar = Instance.new("TextButton")
+titleBar.Size = UDim2.new(1, 0, 0, 28)
+titleBar.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
+titleBar.TextColor3 = Color3.fromRGB(255, 255, 255)
+titleBar.TextSize = 13
+titleBar.Font = Enum.Font.SourceSansBold
+titleBar.Text = "  OCC iOS Menu"
+titleBar.TextXAlignment = Enum.TextXAlignment.Left
+local titleCorner = Instance.new("UICorner")
+titleCorner.CornerRadius = UDim.new(0, 6)
+titleCorner.Parent = titleBar
+titleBar.Parent = mainFrame
+makeDraggable(titleBar, mainFrame)
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0, 26, 0, 26)
+closeBtn.Position = UDim2.new(1, -28, 0, 1)
+closeBtn.BackgroundColor3 = Color3.fromRGB(180, 0, 0)
+closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeBtn.TextSize = 12
+closeBtn.Font = Enum.Font.SourceSansBold
+closeBtn.Text = "X"
+local closeCorner = Instance.new("UICorner")
+closeCorner.CornerRadius = UDim.new(0, 5)
+closeCorner.Parent = closeBtn
+closeBtn.Parent = titleBar
+
+local container = Instance.new("Frame")
+container.Size = UDim2.new(1, -8, 1, -36)
+container.Position = UDim2.new(0, 4, 0, 32)
+container.BackgroundTransparency = 1
+container.Parent = mainFrame
+
+local UIListLayout = Instance.new("UIListLayout")
+UIListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+UIListLayout.Padding = UDim.new(0, 6)
+UIListLayout.Parent = container
+
+local espButton = Instance.new("TextButton")
+espButton.Size = UDim2.new(1, 0, 0, 32)
+espButton.BackgroundColor3 = Color3.fromRGB(0, 150, 0)
+espButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+espButton.TextSize = 12
+espButton.Font = Enum.Font.SourceSansBold
+espButton.Text = "ESP: 開啟"
+local espBtnCorner = Instance.new("UICorner")
+espBtnCorner.CornerRadius = UDim.new(0, 4)
+espBtnCorner.Parent = espButton
+espButton.Parent = container
+
+local spinButton = Instance.new("TextButton")
+spinButton.Size = UDim2.new(1, 0, 0, 32)
+spinButton.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+spinButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+spinButton.TextSize = 12
+spinButton.Font = Enum.Font.SourceSansBold
+spinButton.Text = "極速旋轉: 關閉"
+local spinBtnCorner = Instance.new("UICorner")
+spinBtnCorner.CornerRadius = UDim.new(0, 4)
+spinBtnCorner.Parent = spinButton
+spinButton.Parent = container
+
+local eyeButton = Instance.new("TextButton")
+eyeButton.Size = UDim2.new(1, 0, 0, 32)
+eyeButton.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+eyeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+eyeButton.TextSize = 12
+eyeButton.Font = Enum.Font.SourceSansBold
+eyeButton.Text = "天眼系統: 關閉"
+local eyeBtnCorner = Instance.new("UICorner")
+eyeBtnCorner.CornerRadius = UDim.new(0, 4)
+eyeBtnCorner.Parent = eyeButton
+eyeButton.Parent = container
+
+local aimButton = Instance.new("TextButton")
+aimButton.Size = UDim2.new(1, 0, 0, 32)
+aimButton.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+aimButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+aimButton.TextSize = 12
+aimButton.Font = Enum.Font.SourceSansBold
+aimButton.Text = "準心瞄準: 關閉"
+local aimBtnCorner = Instance.new("UICorner")
+aimBtnCorner.CornerRadius = UDim.new(0, 4)
+aimBtnCorner.Parent = aimButton
+aimButton.Parent = container
+
+-- 3. 天眼查詢系統面板（可拖曳）
+local eyeFrame = Instance.new("Frame")
+eyeFrame.Name = "EyeFrame"
+eyeFrame.Size = UDim2.new(0, 240, 0, 210)
+eyeFrame.Position = UDim2.new(0, 190, 0.25, 0)
+eyeFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+eyeFrame.BackgroundTransparency = 0.2
+eyeFrame.BorderSizePixel = 0
+eyeFrame.Visible = false
+local eyeCorner = Instance.new("UICorner")
+eyeCorner.CornerRadius = UDim.new(0, 6)
+eyeCorner.Parent = eyeFrame
+eyeFrame.Parent = screenGui
+
+local eyeTitle = Instance.new("TextButton")
+eyeTitle.Size = UDim2.new(1, 0, 0, 26)
+eyeTitle.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+eyeTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+eyeTitle.TextSize = 13
+eyeTitle.Font = Enum.Font.SourceSansBold
+eyeTitle.Text = "  天眼查詢系統"
+eyeTitle.TextXAlignment = Enum.TextXAlignment.Left
+local eyeTitleCorner = Instance.new("UICorner")
+eyeTitleCorner.CornerRadius = UDim.new(0, 6)
+eyeTitleCorner.Parent = eyeTitle
+eyeTitle.Parent = eyeFrame
+makeDraggable(eyeTitle, eyeFrame)
+
+local closeEyeBtn = Instance.new("TextButton")
+closeEyeBtn.Size = UDim2.new(0, 24, 0, 24)
+closeEyeBtn.Position = UDim2.new(1, -26, 0, 1)
+closeEyeBtn.BackgroundColor3 = Color3.fromRGB(180, 0, 0)
+closeEyeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeEyeBtn.TextSize = 11
+closeEyeBtn.Font = Enum.Font.SourceSansBold
+closeEyeBtn.Text = "X"
+local closeEyeCorner = Instance.new("UICorner")
+closeEyeCorner.CornerRadius = UDim.new(0, 4)
+closeEyeCorner.Parent = closeEyeBtn
+closeEyeBtn.Parent = eyeTitle
+
+local inputBox = Instance.new("TextBox")
+inputBox.Size = UDim2.new(1, -12, 0, 28)
+inputBox.Position = UDim2.new(0, 6, 0, 32)
+inputBox.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+inputBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+inputBox.PlaceholderText = "輸入目標玩家名稱或ID..."
+inputBox.Text = ""
+inputBox.TextSize = 12
+inputBox.Font = Enum.Font.SourceSans
+local inputCorner = Instance.new("UICorner")
+inputCorner.CornerRadius = UDim.new(0, 4)
+inputCorner.Parent = inputBox
+inputBox.Parent = eyeFrame
+
+local resultLabel = Instance.new("TextLabel")
+resultLabel.Size = UDim2.new(1, -12, 0, 100)
+resultLabel.Position = UDim2.new(0, 6, 0, 66)
+resultLabel.BackgroundColor3 = Color3.fromRGB(10, 10, 10)
+resultLabel.BackgroundTransparency = 0.5
+resultLabel.TextColor3 = Color3.fromRGB(0, 255, 0)
+resultLabel.TextSize = 11
+resultLabel.TextXAlignment = Enum.TextXAlignment.Left
+resultLabel.TextYAlignment = Enum.TextYAlignment.Top
+resultLabel.Font = Enum.Font.Code
+resultLabel.Text = "請輸入玩家 ID 進行查詢..."
+local resultCorner = Instance.new("UICorner")
+resultCorner.CornerRadius = UDim.new(0, 4)
+resultCorner.Parent = resultLabel
+resultLabel.Parent = eyeFrame
+
+local tpButton = Instance.new("TextButton")
+tpButton.Size = UDim2.new(1, -12, 0, 28)
+tpButton.Position = UDim2.new(0, 6, 0, 172)
+tpButton.BackgroundColor3 = Color3.fromRGB(150, 0, 150)
+tpButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+tpButton.TextSize = 12
+tpButton.Font = Enum.Font.SourceSansBold
+tpButton.Text = "傳送到該玩家"
+local tpCorner = Instance.new("UICorner")
+tpCorner.CornerRadius = UDim.new(0, 4)
+tpCorner.Parent = tpButton
+tpButton.Parent = eyeFrame
+
+-- 4. 準心瞄準系統面板（可拖曳 + 附近瞄準 + 手動輸入）
+local aimFrame = Instance.new("Frame")
+aimFrame.Name = "AimFrame"
+aimFrame.Size = UDim2.new(0, 275, 0, 255)
+aimFrame.Position = UDim2.new(0, 190, 0.48, 0)
+aimFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+aimFrame.BackgroundTransparency = 0.2
+aimFrame.BorderSizePixel = 0
+aimFrame.Visible = false
+local aimCorner = Instance.new("UICorner")
+aimCorner.CornerRadius = UDim.new(0, 6)
+aimCorner.Parent = aimFrame
+aimFrame.Parent = screenGui
+
+local aimTitle = Instance.new("TextButton")
+aimTitle.Size = UDim2.new(1, 0, 0, 26)
+aimTitle.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+aimTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+aimTitle.TextSize = 13
+aimTitle.Font = Enum.Font.SourceSansBold
+aimTitle.Text = "  準心瞄準系統"
+aimTitle.TextXAlignment = Enum.TextXAlignment.Left
+local aimTitleCorner = Instance.new("UICorner")
+aimTitleCorner.CornerRadius = UDim.new(0, 6)
+aimTitleCorner.Parent = aimTitle
+aimTitle.Parent = aimFrame
+makeDraggable(aimTitle, aimFrame)
+
+local openSettingsBtn = Instance.new("TextButton")
+openSettingsBtn.Size = UDim2.new(0, 56, 0, 22)
+openSettingsBtn.Position = UDim2.new(1, -86, 0, 2)
+openSettingsBtn.BackgroundColor3 = Color3.fromRGB(0, 110, 200)
+openSettingsBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+openSettingsBtn.TextSize = 11
+openSettingsBtn.Font = Enum.Font.SourceSansBold
+openSettingsBtn.Text = "部位/機率"
+local settingsBtnCorner = Instance.new("UICorner")
+settingsBtnCorner.CornerRadius = UDim.new(0, 4)
+settingsBtnCorner.Parent = openSettingsBtn
+openSettingsBtn.Parent = aimTitle
+
+local closeAimBtn = Instance.new("TextButton")
+closeAimBtn.Size = UDim2.new(0, 24, 0, 24)
+closeAimBtn.Position = UDim2.new(1, -26, 0, 1)
+closeAimBtn.BackgroundColor3 = Color3.fromRGB(180, 0, 0)
+closeAimBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeAimBtn.TextSize = 11
+closeAimBtn.Font = Enum.Font.SourceSansBold
+closeAimBtn.Text = "X"
+local closeAimCorner = Instance.new("UICorner")
+closeAimCorner.CornerRadius = UDim.new(0, 4)
+closeAimCorner.Parent = closeAimBtn
+closeAimBtn.Parent = aimTitle
+
+local nearAimBtn = Instance.new("TextButton")
+nearAimBtn.Size = UDim2.new(1, -12, 0, 26)
+nearAimBtn.Position = UDim2.new(0, 6, 0, 31)
+nearAimBtn.BackgroundColor3 = Color3.fromRGB(65, 65, 65)
+nearAimBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+nearAimBtn.TextSize = 12
+nearAimBtn.Font = Enum.Font.SourceSansBold
+nearAimBtn.Text = "附近瞄準 (指定玩家): 關閉"
+local nearAimCorner = Instance.new("UICorner")
+nearAimCorner.CornerRadius = UDim.new(0, 4)
+nearAimCorner.Parent = nearAimBtn
+nearAimBtn.Parent = aimFrame
+
+local aimContainer = Instance.new("Frame")
+aimContainer.Size = UDim2.new(1, -12, 0, 145)
+aimContainer.Position = UDim2.new(0, 6, 0, 62)
+aimContainer.BackgroundTransparency = 1
+aimContainer.Parent = aimFrame
+
+local aimListLayout = Instance.new("UIListLayout")
+aimListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+aimListLayout.Padding = UDim.new(0, 4)
+aimListLayout.Parent = aimContainer
+
+local aimBoxes = {}
+local aimSelectBtns = {}
+
+local function updateSelectButtonsUI()
+    for idx, btn in ipairs(aimSelectBtns) do
+        if activeAimIndex == idx and not nearAimEnabled then
+            btn.Text = "已選"
+            btn.BackgroundColor3 = Color3.fromRGB(0, 160, 0)
+        else
+            btn.Text = "選擇"
+            btn.BackgroundColor3 = Color3.fromRGB(65, 65, 65)
+        end
+    end
+end
+
+local function updateNearAimUI()
+    if nearAimEnabled then
+        nearAimBtn.Text = "附近瞄準 (指定玩家): 開啟"
+        nearAimBtn.BackgroundColor3 = Color3.fromRGB(0, 150, 0)
+    else
+        nearAimBtn.Text = "附近瞄準 (指定玩家): 關閉"
+        nearAimBtn.BackgroundColor3 = Color3.fromRGB(65, 65, 65)
+    end
+    updateSelectButtonsUI()
+end
+
+for i = 1, 5 do
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 25)
+    row.BackgroundTransparency = 1
+    row.LayoutOrder = i
+    row.Parent = aimContainer
+
+    local box = Instance.new("TextBox")
+    box.Size = UDim2.new(1, -56, 1, 0)
+    box.Position = UDim2.new(0, 0, 0, 0)
+    box.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+    box.TextColor3 = Color3.fromRGB(255, 255, 255)
+    box.PlaceholderText = "手動輸入目標 " .. i .. "..."
+    box.Text = ""
+    box.TextSize = 11
+    box.Font = Enum.Font.SourceSans
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 4)
+    corner.Parent = box
+    box.Parent = row
+
+    local selectBtn = Instance.new("TextButton")
+    selectBtn.Size = UDim2.new(0, 50, 1, 0)
+    selectBtn.Position = UDim2.new(1, -50, 0, 0)
+    selectBtn.BackgroundColor3 = Color3.fromRGB(65, 65, 65)
+    selectBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    selectBtn.TextSize = 11
+    selectBtn.Font = Enum.Font.SourceSansBold
+    selectBtn.Text = "選擇"
+    local btnCorner = Instance.new("UICorner")
+    btnCorner.CornerRadius = UDim.new(0, 4)
+    btnCorner.Parent = selectBtn
+    selectBtn.Parent = row
+
+    selectBtn.Activated:Connect(function()
+        nearAimEnabled = false
+        updateNearAimUI()
+        if activeAimIndex == i then
+            activeAimIndex = nil
+            targetPlayerToAim = nil
+        else
+            activeAimIndex = i
+        end
+        updateSelectButtonsUI()
+    end)
+
+    table.insert(aimBoxes, box)
+    table.insert(aimSelectBtns, selectBtn)
+end
+
+local aimStatusLabel = Instance.new("TextLabel")
+aimStatusLabel.Size = UDim2.new(1, -12, 0, 32)
+aimStatusLabel.Position = UDim2.new(0, 6, 0, 214)
+aimStatusLabel.BackgroundColor3 = Color3.fromRGB(10, 10, 10)
+aimStatusLabel.BackgroundTransparency = 0.5
+aimStatusLabel.TextColor3 = Color3.fromRGB(255, 100, 100)
+aimStatusLabel.TextSize = 11
+aimStatusLabel.TextXAlignment = Enum.TextXAlignment.Center
+aimStatusLabel.Font = Enum.Font.Code
+aimStatusLabel.Text = "狀態: 未選擇鎖定目標"
+local aimStatusCorner = Instance.new("UICorner")
+aimStatusCorner.CornerRadius = UDim.new(0, 4)
+aimStatusCorner.Parent = aimStatusLabel
+aimStatusLabel.Parent = aimFrame
+
+-- 5. 衍生子系統：附近瞄準（指定玩家）面板（啟動最少5個，可增減輸入框，可自由拖曳）
+local nearAimFrame = Instance.new("Frame")
+nearAimFrame.Name = "NearAimFrame"
+nearAimFrame.Size = UDim2.new(0, 245, 0, 245)
+nearAimFrame.Position = UDim2.new(0, 475, 0.25, 0)
+nearAimFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+nearAimFrame.BackgroundTransparency = 0.15
+nearAimFrame.BorderSizePixel = 0
+nearAimFrame.Visible = false
+local nearAimCorner = Instance.new("UICorner")
+nearAimCorner.CornerRadius = UDim.new(0, 6)
+nearAimCorner.Parent = nearAimFrame
+nearAimFrame.Parent = screenGui
+
+local nearAimTitle = Instance.new("TextButton")
+nearAimTitle.Size = UDim2.new(1, 0, 0, 26)
+nearAimTitle.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+nearAimTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+nearAimTitle.TextSize = 12
+nearAimTitle.Font = Enum.Font.SourceSansBold
+nearAimTitle.Text = "  附近瞄準 (指定玩家)"
+nearAimTitle.TextXAlignment = Enum.TextXAlignment.Left
+local nearAimTitleCorner = Instance.new("UICorner")
+nearAimTitleCorner.CornerRadius = UDim.new(0, 6)
+nearAimTitleCorner.Parent = nearAimTitle
+nearAimTitle.Parent = nearAimFrame
+makeDraggable(nearAimTitle, nearAimFrame)
+
+-- 新增輸入框按鈕 (+)
+local addBoxBtn = Instance.new("TextButton")
+addBoxBtn.Size = UDim2.new(0, 22, 0, 22)
+addBoxBtn.Position = UDim2.new(1, -76, 0, 2)
+addBoxBtn.BackgroundColor3 = Color3.fromRGB(0, 130, 200)
+addBoxBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+addBoxBtn.TextSize = 14
+addBoxBtn.Font = Enum.Font.SourceSansBold
+addBoxBtn.Text = "+"
+local addBoxCorner = Instance.new("UICorner")
+addBoxCorner.CornerRadius = UDim.new(0, 4)
+addBoxCorner.Parent = addBoxBtn
+addBoxBtn.Parent = nearAimTitle
+
+-- 減少輸入框按鈕 (-)，最少保留 5 個
+local removeBoxBtn = Instance.new("TextButton")
+removeBoxBtn.Size = UDim2.new(0, 22, 0, 22)
+removeBoxBtn.Position = UDim2.new(1, -51, 0, 2)
+removeBoxBtn.BackgroundColor3 = Color3.fromRGB(90, 90, 100)
+removeBoxBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+removeBoxBtn.TextSize = 14
+removeBoxBtn.Font = Enum.Font.SourceSansBold
+removeBoxBtn.Text = "-"
+local removeBoxCorner = Instance.new("UICorner")
+removeBoxCorner.CornerRadius = UDim.new(0, 4)
+removeBoxCorner.Parent = removeBoxBtn
+removeBoxBtn.Parent = nearAimTitle
+
+local closeNearAimBtn = Instance.new("TextButton")
+closeNearAimBtn.Size = UDim2.new(0, 22, 0, 22)
+closeNearAimBtn.Position = UDim2.new(1, -25, 0, 2)
+closeNearAimBtn.BackgroundColor3 = Color3.fromRGB(180, 0, 0)
+closeNearAimBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeNearAimBtn.TextSize = 11
+closeNearAimBtn.Font = Enum.Font.SourceSansBold
+closeNearAimBtn.Text = "X"
+local closeNearAimCorner = Instance.new("UICorner")
+closeNearAimCorner.CornerRadius = UDim.new(0, 4)
+closeNearAimCorner.Parent = closeNearAimBtn
+closeNearAimBtn.Parent = nearAimTitle
+
+local nearToggleRowBtn = Instance.new("TextButton")
+nearToggleRowBtn.Size = UDim2.new(1, -12, 0, 24)
+nearToggleRowBtn.Position = UDim2.new(0, 6, 0, 31)
+nearToggleRowBtn.BackgroundColor3 = Color3.fromRGB(0, 150, 0)
+nearToggleRowBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+nearToggleRowBtn.TextSize = 11
+nearToggleRowBtn.Font = Enum.Font.SourceSansBold
+nearToggleRowBtn.Text = "附近瞄準狀態: 開啟"
+local nearToggleCorner = Instance.new("UICorner")
+nearToggleCorner.CornerRadius = UDim.new(0, 4)
+nearToggleCorner.Parent = nearToggleRowBtn
+nearToggleRowBtn.Parent = nearAimFrame
+
+local function syncNearAimButtons()
+    if nearAimEnabled then
+        nearToggleRowBtn.Text = "附近瞄準狀態: 開啟"
+        nearToggleRowBtn.BackgroundColor3 = Color3.fromRGB(0, 150, 0)
+    else
+        nearToggleRowBtn.Text = "附近瞄準狀態: 關閉"
+        nearToggleRowBtn.BackgroundColor3 = Color3.fromRGB(65, 65, 65)
+    end
+    updateNearAimUI()
+end
+
+nearToggleRowBtn.Activated:Connect(function()
+    nearAimEnabled = not nearAimEnabled
+    if nearAimEnabled then
+        activeAimIndex = nil
+    end
+    syncNearAimButtons()
+end)
+
+nearAimBtn.Activated:Connect(function()
+    nearAimEnabled = not nearAimEnabled
+    if nearAimEnabled then
+        activeAimIndex = nil
+        nearAimPanelOpen = true
+        nearAimFrame.Visible = true
+    else
+        nearAimPanelOpen = false
+        nearAimFrame.Visible = false
+    end
+    syncNearAimButtons()
+end)
+
+closeNearAimBtn.Activated:Connect(function()
+    nearAimPanelOpen = false
+    nearAimFrame.Visible = false
+end)
+
+-- 可滾動容器，支援超過 5 個輸入框時上下滑動
+local allowedScroll = Instance.new("ScrollingFrame")
+allowedScroll.Size = UDim2.new(1, -12, 1, -64)
+allowedScroll.Position = UDim2.new(0, 6, 0, 60)
+allowedScroll.BackgroundTransparency = 1
+allowedScroll.BorderSizePixel = 0
+allowedScroll.ScrollBarThickness = 4
+allowedScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+allowedScroll.Parent = nearAimFrame
+
+local allowedLayout = Instance.new("UIListLayout")
+allowedLayout.SortOrder = Enum.SortOrder.LayoutOrder
+allowedLayout.Padding = UDim.new(0, 4)
+allowedLayout.Parent = allowedScroll
+
+local function refreshAllowedCanvas()
+    local count = #allowedBoxes
+    local rowHeight = 25
+    local pad = 4
+    local totalHeight = count * (rowHeight + pad)
+    allowedScroll.CanvasSize = UDim2.new(0, 0, 0, totalHeight)
+    if count <= MIN_FILTER_BOXES then
+        nearAimFrame.Size = UDim2.new(0, 245, 0, 215)
+    else
+        nearAimFrame.Size = UDim2.new(0, 245, 0, 250)
+    end
+end
+
+local function addAllowedBox(index)
+    local box = Instance.new("TextBox")
+    box.Size = UDim2.new(1, -6, 0, 25)
+    box.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+    box.TextColor3 = Color3.fromRGB(255, 255, 255)
+    box.PlaceholderText = "指定玩家 " .. index .. " (輸入名稱/ID)..."
+    box.Text = ""
+    box.TextSize = 11
+    box.Font = Enum.Font.SourceSans
+    box.LayoutOrder = index
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 4)
+    corner.Parent = box
+    box.Parent = allowedScroll
+    table.insert(allowedBoxes, box)
+    refreshAllowedCanvas()
+end
+
+-- 啟動時建立最少 5 個輸入框
+for i = 1, MIN_FILTER_BOXES do
+    addAllowedBox(i)
+end
+
+addBoxBtn.Activated:Connect(function()
+    addAllowedBox(#allowedBoxes + 1)
+end)
+
+removeBoxBtn.Activated:Connect(function()
+    if #allowedBoxes > MIN_FILTER_BOXES then
+        local lastBox = table.remove(allowedBoxes)
+        if lastBox then
+            lastBox:Destroy()
+        end
+        refreshAllowedCanvas()
+    end
+end)
+
+-- 6. 衍生子系統：瞄準部位與命中機率面板（獨立視窗、可自由拖曳）
+local aimSettingsFrame = Instance.new("Frame")
+aimSettingsFrame.Name = "AimSettingsFrame"
+aimSettingsFrame.Size = UDim2.new(0, 220, 0, 175)
+aimSettingsFrame.Position = UDim2.new(0, 475, 0.56, 0)
+aimSettingsFrame.BackgroundColor3 = Color3.fromRGB(22, 22, 26)
+aimSettingsFrame.BackgroundTransparency = 0.15
+aimSettingsFrame.BorderSizePixel = 0
+aimSettingsFrame.Visible = false
+local aimSetCorner = Instance.new("UICorner")
+aimSetCorner.CornerRadius = UDim.new(0, 6)
+aimSetCorner.Parent = aimSettingsFrame
+aimSettingsFrame.Parent = screenGui
+
+local aimSetTitle = Instance.new("TextButton")
+aimSetTitle.Size = UDim2.new(1, 0, 0, 26)
+aimSetTitle.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+aimSetTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+aimSetTitle.TextSize = 13
+aimSetTitle.Font = Enum.Font.SourceSansBold
+aimSetTitle.Text = "  瞄準部位與命中機率"
+aimSetTitle.TextXAlignment = Enum.TextXAlignment.Left
+local aimSetTitleCorner = Instance.new("UICorner")
+aimSetTitleCorner.CornerRadius = UDim.new(0, 6)
+aimSetTitleCorner.Parent = aimSetTitle
+aimSetTitle.Parent = aimSettingsFrame
+makeDraggable(aimSetTitle, aimSettingsFrame)
+
+local closeAimSetBtn = Instance.new("TextButton")
+closeAimSetBtn.Size = UDim2.new(0, 24, 0, 24)
+closeAimSetBtn.Position = UDim2.new(1, -26, 0, 1)
+closeAimSetBtn.BackgroundColor3 = Color3.fromRGB(180, 0, 0)
+closeAimSetBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeAimSetBtn.TextSize = 11
+closeAimSetBtn.Font = Enum.Font.SourceSansBold
+closeAimSetBtn.Text = "X"
+local closeAimSetCorner = Instance.new("UICorner")
+closeAimSetCorner.CornerRadius = UDim.new(0, 4)
+closeAimSetCorner.Parent = closeAimSetBtn
+closeAimSetBtn.Parent = aimSetTitle
+
+local partLabel = Instance.new("TextLabel")
+partLabel.Size = UDim2.new(1, -12, 0, 20)
+partLabel.Position = UDim2.new(0, 6, 0, 32)
+partLabel.BackgroundTransparency = 1
+partLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+partLabel.TextSize = 12
+partLabel.TextXAlignment = Enum.TextXAlignment.Left
+partLabel.Font = Enum.Font.SourceSansBold
+partLabel.Text = "鎖定部位:"
+partLabel.Parent = aimSettingsFrame
+
+local headBtn = Instance.new("TextButton")
+headBtn.Size = UDim2.new(0.46, 0, 0, 28)
+headBtn.Position = UDim2.new(0.03, 0, 0, 54)
+headBtn.BackgroundColor3 = Color3.fromRGB(0, 150, 0)
+headBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+headBtn.TextSize = 12
+headBtn.Font = Enum.Font.SourceSansBold
+headBtn.Text = "頭部 (Head)"
+local headBtnCorner = Instance.new("UICorner")
+headBtnCorner.CornerRadius = UDim.new(0, 4)
+headBtnCorner.Parent = headBtn
+headBtn.Parent = aimSettingsFrame
+
+local bodyBtn = Instance.new("TextButton")
+bodyBtn.Size = UDim2.new(0.46, 0, 0, 28)
+bodyBtn.Position = UDim2.new(0.51, 0, 0, 54)
+bodyBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+bodyBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+bodyBtn.TextSize = 12
+bodyBtn.Font = Enum.Font.SourceSansBold
+bodyBtn.Text = "身體 (Body)"
+local bodyBtnCorner = Instance.new("UICorner")
+bodyBtnCorner.CornerRadius = UDim.new(0, 4)
+bodyBtnCorner.Parent = bodyBtn
+bodyBtn.Parent = aimSettingsFrame
+
+local chanceLabel = Instance.new("TextLabel")
+chanceLabel.Size = UDim2.new(1, -12, 0, 20)
+chanceLabel.Position = UDim2.new(0, 6, 0, 92)
+chanceLabel.BackgroundTransparency = 1
+chanceLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+chanceLabel.TextSize = 12
+chanceLabel.TextXAlignment = Enum.TextXAlignment.Left
+chanceLabel.Font = Enum.Font.SourceSansBold
+chanceLabel.Text = "命中機率 (0% - 100%):"
+chanceLabel.Parent = aimSettingsFrame
+
+local minusChanceBtn = Instance.new("TextButton")
+minusChanceBtn.Size = UDim2.new(0, 36, 0, 30)
+minusChanceBtn.Position = UDim2.new(0, 6, 0, 116)
+minusChanceBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+minusChanceBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+minusChanceBtn.TextSize = 14
+minusChanceBtn.Font = Enum.Font.SourceSansBold
+minusChanceBtn.Text = "-10"
+local minusCorner = Instance.new("UICorner")
+minusCorner.CornerRadius = UDim.new(0, 4)
+minusCorner.Parent = minusChanceBtn
+minusChanceBtn.Parent = aimSettingsFrame
+
+local chanceInputBox = Instance.new("TextBox")
+chanceInputBox.Size = UDim2.new(1, -92, 0, 30)
+chanceInputBox.Position = UDim2.new(0, 46, 0, 116)
+chanceInputBox.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+chanceInputBox.TextColor3 = Color3.fromRGB(0, 255, 120)
+chanceInputBox.TextSize = 13
+chanceInputBox.Font = Enum.Font.SourceSansBold
+chanceInputBox.Text = "100"
+local chanceBoxCorner = Instance.new("UICorner")
+chanceBoxCorner.CornerRadius = UDim.new(0, 4)
+chanceBoxCorner.Parent = chanceInputBox
+chanceInputBox.Parent = aimSettingsFrame
+
+local plusChanceBtn = Instance.new("TextButton")
+plusChanceBtn.Size = UDim2.new(0, 36, 0, 30)
+plusChanceBtn.Position = UDim2.new(1, -42, 0, 116)
+plusChanceBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+plusChanceBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+plusChanceBtn.TextSize = 14
+plusChanceBtn.Font = Enum.Font.SourceSansBold
+plusChanceBtn.Text = "+10"
+local plusCorner = Instance.new("UICorner")
+plusCorner.CornerRadius = UDim.new(0, 4)
+plusCorner.Parent = plusChanceBtn
+plusChanceBtn.Parent = aimSettingsFrame
+
+local function updatePartButtons()
+    if aimPartMode == "Head" then
+        headBtn.BackgroundColor3 = Color3.fromRGB(0, 150, 0)
+        bodyBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+    else
+        headBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+        bodyBtn.BackgroundColor3 = Color3.fromRGB(0, 150, 0)
+    end
+end
+
+headBtn.Activated:Connect(function()
+    aimPartMode = "Head"
+    updatePartButtons()
+end)
+
+bodyBtn.Activated:Connect(function()
+    aimPartMode = "Body"
+    updatePartButtons()
+end)
+
+local function setHitChance(val)
+    local num = tonumber(val)
+    if num then
+        hitChance = math.clamp(math.floor(num), 0, 100)
+    end
+    chanceInputBox.Text = tostring(hitChance)
+end
+
+minusChanceBtn.Activated:Connect(function()
+    setHitChance(hitChance - 10)
+end)
+
+plusChanceBtn.Activated:Connect(function()
+    setHitChance(hitChance + 10)
+end)
+
+chanceInputBox.FocusLost:Connect(function()
+    setHitChance(chanceInputBox.Text)
+end)
+
+-- 重新開啟選單的小浮動按鈕
+local reopenBtn = Instance.new("TextButton")
+reopenBtn.Size = UDim2.new(0, 70, 0, 26)
+reopenBtn.Position = UDim2.new(0, 10, 0, 35)
+reopenBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+reopenBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+reopenBtn.TextSize = 11
+reopenBtn.Font = Enum.Font.SourceSansBold
+reopenBtn.Text = "開啟選單"
+local reopenCorner = Instance.new("UICorner")
+reopenCorner.CornerRadius = UDim.new(0, 4)
+reopenCorner.Parent = reopenBtn
+reopenBtn.Visible = false
+reopenBtn.Parent = screenGui
+
+-- 主選單按鈕互動
+espButton.Activated:Connect(function()
+    espEnabled = not espEnabled
+    if espEnabled then
+        espButton.Text = "ESP: 開啟"
+        espButton.BackgroundColor3 = Color3.fromRGB(0, 150, 0)
+    else
+        espButton.Text = "ESP: 關閉"
+        espButton.BackgroundColor3 = Color3.fromRGB(150, 0, 0)
+    end
+end)
+
+spinButton.Activated:Connect(function()
+    spinEnabled = not spinEnabled
+    if spinEnabled then
+        spinButton.Text = "極速旋轉: 開啟"
+        spinButton.BackgroundColor3 = Color3.fromRGB(0, 150, 0)
+    else
+        spinButton.Text = "極速旋轉: 關閉"
+        spinButton.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+    end
+end)
+
+eyeButton.Activated:Connect(function()
+    eyeOpen = not eyeOpen
+    eyeFrame.Visible = eyeOpen
+    if eyeOpen then
+        eyeButton.Text = "天眼系統: 開啟"
+        eyeButton.BackgroundColor3 = Color3.fromRGB(0, 150, 0)
+    else
+        eyeButton.Text = "天眼系統: 關閉"
+        eyeButton.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+    end
+end)
+
+aimButton.Activated:Connect(function()
+    aimOpen = not aimOpen
+    aimFrame.Visible = aimOpen
+    if aimOpen then
+        aimButton.Text = "準心瞄準: 開啟"
+        aimButton.BackgroundColor3 = Color3.fromRGB(0, 150, 0)
+    else
+        aimButton.Text = "準心瞄準: 關閉"
+        aimButton.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+        aimSettingsFrame.Visible = false
+        aimSettingsOpen = false
+        nearAimFrame.Visible = false
+        nearAimPanelOpen = false
+        targetPlayerToAim = nil
+    end
+end)
+
+openSettingsBtn.Activated:Connect(function()
+    aimSettingsOpen = not aimSettingsOpen
+    aimSettingsFrame.Visible = aimSettingsOpen
+end)
+
+closeAimSetBtn.Activated:Connect(function()
+    aimSettingsOpen = false
+    aimSettingsFrame.Visible = false
+end)
+
+tpButton.Activated:Connect(function()
+    if targetPlayerToTeleport and targetPlayerToTeleport.Character and targetPlayerToTeleport.Character:FindFirstChild("HumanoidRootPart") then
+        if LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then
+            LocalPlayer.Character.HumanoidRootPart.CFrame = targetPlayerToTeleport.Character.HumanoidRootPart.CFrame + Vector3.new(0, 3, 0)
+        end
+    end
+end)
+
+closeBtn.Activated:Connect(function()
+    mainFrame.Visible = false
+    eyeFrame.Visible = false
+    aimFrame.Visible = false
+    aimSettingsFrame.Visible = false
+    nearAimFrame.Visible = false
+    reopenBtn.Visible = true
+end)
+
+closeEyeBtn.Activated:Connect(function()
+    eyeFrame.Visible = false
+    eyeOpen = false
+    eyeButton.Text = "天眼系統: 關閉"
+    eyeButton.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+end)
+
+closeAimBtn.Activated:Connect(function()
+    aimFrame.Visible = false
+    aimSettingsFrame.Visible = false
+    nearAimFrame.Visible = false
+    aimOpen = false
+    aimSettingsOpen = false
+    nearAimPanelOpen = false
+    targetPlayerToAim = nil
+    aimButton.Text = "準心瞄準: 關閉"
+    aimButton.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+end)
+
+reopenBtn.Activated:Connect(function()
+    mainFrame.Visible = true
+    reopenBtn.Visible = false
+end)
+
+-- 儲存玩家 ESP 的 Highlight 快取
+local espCache = {}
+
+local function removeESP(player)
+    if espCache[player] then
+        for _, obj in pairs(espCache[player]) do
+            if obj then
+                pcall(function() obj:Destroy() end)
+            end
+        end
+        espCache[player] = nil
+    end
+end
+
+Players.PlayerRemoving:Connect(removeESP)
+
+-- 主渲染與功能迴圈
+RunService.RenderStepped:Connect(function()
+    local t = (math.sin(tick() * 3) + 1) / 2
+    local hue = t * 0.83
+    local dynamicColor = Color3.fromHSV(hue, 1, 1)
+
+    local totalPlayers = #Players:GetPlayers()
+    local activeCount = 0
+
+    -- 極速無限旋轉
+    if spinEnabled and LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then
+        local rootPart = LocalPlayer.Character.HumanoidRootPart
+        rootPart.CFrame = rootPart.CFrame * CFrame.Angles(0, math.rad(90), 0)
+    end
+
+    -- 天眼查詢邏輯
+    if eyeOpen and inputBox.Text ~= "" then
+        local targetName = string.lower(inputBox.Text)
+        local found = false
+        for _, p in ipairs(Players:GetPlayers()) do
+            if string.find(string.lower(p.Name), targetName) or string.find(string.lower(p.DisplayName), targetName) or tostring(p.UserId) == targetName then
+                targetPlayerToTeleport = p
+                if p.Character and p.Character:FindFirstChild("Humanoid") and p.Character:FindFirstChild("HumanoidRootPart") then
+                    local hum = p.Character.Humanoid
+                    local root = p.Character.HumanoidRootPart
+                    local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                    local dist = myRoot and math.floor((root.Position - myRoot.Position).Magnitude) or 0
+                    
+                    resultLabel.Text = string.format(
+                        "帳號: %s\n顯示名: %s\nUID: %d\n血量: %d / %d\n距離: %d 格\n坐標: X:%d Y:%d Z:%d", 
+                        p.Name, p.DisplayName, p.UserId, 
+                        math.floor(hum.Health), math.floor(hum.MaxHealth), dist, 
+                        math.floor(root.Position.X), math.floor(root.Position.Y), math.floor(root.Position.Z)
+                    )
+                    found = true
+                    break
+                end
+            end
+        end
+        if not found then
+            targetPlayerToTeleport = nil
+            resultLabel.Text = "查無此玩家或目標不在遊戲中"
+        end
+    end
+
+    -- 準心瞄準邏輯（附近瞄準鎖定「指定玩家」或「手動選擇目標」）
+    if aimOpen then
+        local partNameZh = (aimPartMode == "Head") and "頭" or "身"
+        if nearAimEnabled then
+            local nearest, dist = getNearestDesignatedTarget()
+            if nearest then
+                targetPlayerToAim = nearest
+                aimStatusLabel.TextColor3 = Color3.fromRGB(0, 255, 120)
+                aimStatusLabel.Text = string.format("指定最近: %s (%d格) [%s | %d%%]", nearest.Name, dist, partNameZh, hitChance)
+            else
+                targetPlayerToAim = nil
+                aimStatusLabel.TextColor3 = Color3.fromRGB(255, 180, 50)
+                aimStatusLabel.Text = "附近瞄準: 無符合的指定存活玩家"
+            end
+        elseif activeAimIndex and aimBoxes[activeAimIndex] then
+            local selectedBox = aimBoxes[activeAimIndex]
+            local activeTargetBoxText = selectedBox.Text
+
+            if activeTargetBoxText ~= "" then
+                local aimTargetName = string.lower(activeTargetBoxText)
+                local foundAimTarget = false
+                for _, p in ipairs(Players:GetPlayers()) do
+                    if string.find(string.lower(p.Name), aimTargetName) or string.find(string.lower(p.DisplayName), aimTargetName) or tostring(p.UserId) == aimTargetName then
+                        if p ~= LocalPlayer and p.Character and p.Character:FindFirstChild("Humanoid") then
+                            if p.Character.Humanoid.Health > 0 then
+                                targetPlayerToAim = p
+                                foundAimTarget = true
+                                aimStatusLabel.TextColor3 = Color3.fromRGB(0, 255, 0)
+                                aimStatusLabel.Text = string.format("鎖定: %s [%s | %d%%]", p.Name, partNameZh, hitChance)
+                                break
+                            end
+                        end
+                    end
+                end
+                if not foundAimTarget then
+                    targetPlayerToAim = nil
+                    aimStatusLabel.TextColor3 = Color3.fromRGB(255, 100, 100)
+                    aimStatusLabel.Text = "狀態: [目標" .. activeAimIndex .. "] 找不到玩家"
+                end
+            else
+                targetPlayerToAim = nil
+                aimStatusLabel.TextColor3 = Color3.fromRGB(255, 180, 50)
+                aimStatusLabel.Text = "狀態: 目標 " .. activeAimIndex .. " 輸入框為空"
+            end
+        else
+            targetPlayerToAim = nil
+            aimStatusLabel.TextColor3 = Color3.fromRGB(255, 100, 100)
+            aimStatusLabel.Text = "狀態: 請開啟附近瞄準或選擇目標"
+        end
+    else
+        targetPlayerToAim = nil
+    end
+
+    -- 執行鏡頭瞄準與命中率計算
+    if aimOpen and targetPlayerToAim and targetPlayerToAim.Character then
+        local targetPart = nil
+        if aimPartMode == "Head" then
+            targetPart = targetPlayerToAim.Character:FindFirstChild("Head")
+        else
+            targetPart = targetPlayerToAim.Character:FindFirstChild("UpperTorso") or targetPlayerToAim.Character:FindFirstChild("Torso") or targetPlayerToAim.Character:FindFirstChild("HumanoidRootPart")
+        end
+
+        if targetPart then
+            if tick() - lastRollTime >= 0.18 then
+                lastRollTime = tick()
+                if math.random(1, 100) <= hitChance then
+                    currentMissOffset = Vector3.new(0, 0, 0)
+                else
+                    local side = (math.random(0, 1) == 0) and -1 or 1
+                    local offsetX = side * (math.random(25, 45) / 10)
+                    local offsetY = (math.random(-20, 25) / 10)
+                    local offsetZ = side * (math.random(25, 45) / 10)
+                    currentMissOffset = Vector3.new(offsetX, offsetY, offsetZ)
+                end
+            end
+
+            Camera.CFrame = CFrame.new(Camera.CFrame.Position, targetPart.Position + currentMissOffset)
+        end
+    end
+
+    -- iOS 專用原生 ESP 渲染
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and player.Character and player.Character:FindFirstChild("HumanoidRootPart") and player.Character:FindFirstChild("Humanoid") then
+            local character = player.Character
+            local humanoid = character.Humanoid
+
+            if humanoid.Health > 0 and espEnabled then
+                activeCount = activeCount + 1
+                if not espCache[player] then
+                    local highlight = Instance.new("Highlight")
+                    highlight.Name = "OSCHighlight"
+                    highlight.Adornee = character
+                    highlight.FillTransparency = 1
+                    highlight.OutlineTransparency = 0
+                    highlight.Parent = character
+
+                    local billboard = Instance.new("BillboardGui")
+                    billboard.Name = "OSCNameTag"
+                    billboard.Adornee = character:FindFirstChild("Head") or character.HumanoidRootPart
+                    billboard.Size = UDim2.new(0, 100, 0, 40)
+                    billboard.StudsOffset = Vector3.new(0, 2.5, 0)
+                    billboard.AlwaysOnTop = true
+
+                    local textLabel = Instance.new("TextLabel")
+                    textLabel.Size = UDim2.new(1, 0, 1, 0)
+                    textLabel.BackgroundTransparency = 1
+                    textLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+                    textLabel.TextStrokeTransparency = 0
+                    textLabel.TextSize = 14
+                    textLabel.Font = Enum.Font.SourceSansBold
+                    textLabel.Text = player.Name
+                    textLabel.Parent = billboard
+
+                    billboard.Parent = character
+                    espCache[player] = {Highlight = highlight, Billboard = billboard}
+                end
+
+                local cache = espCache[player]
+                if cache and cache.Highlight then
+                    cache.Highlight.OutlineColor = dynamicColor
+                end
+            else
+                removeESP(player)
+            end
+        else
+            removeESP(player)
+        end
+    end
+
+    if not espEnabled then
+        for player, _ in pairs(espCache) do
+            removeESP(player)
+        end
+        infoLabel.Text = "線上人數: " .. totalPlayers .. " (ESP關閉)"
+    else
+        infoLabel.Text = "線上: " .. totalPlayers .. " | 顯示: " .. activeCount
+    end
+end)
